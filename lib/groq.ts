@@ -33,10 +33,13 @@ export interface GroqJsonOptions {
 }
 
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions'
-const DEFAULT_MODELS = ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile']
+const DEFAULT_MODELS = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b']
 const RETRYABLE_STATUSES = new Set([400, 404, 408, 422, 429, 500, 502, 503, 504])
 const POSITIVE_LOGO_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const NEGATIVE_LOGO_CACHE_TTL_MS = 12 * 60 * 60 * 1000
+const DEFAULT_WEB_MODEL = 'openai/gpt-oss-20b'
+// Domain and web lookups can use the same model, so web results are marked in the shared cache row.
+const WEB_CACHE_PREFIX = 'web:'
 
 function modelsToTry(overrides?: string[]) {
   const configured = process.env.GROQ_MODEL?.trim()
@@ -96,13 +99,13 @@ function importModels() {
 
 function logoDomainModels() {
   const configured = process.env.GROQ_LOGO_MODEL?.trim()
-  return [...new Set([configured, 'llama-3.1-8b-instant', 'openai/gpt-oss-20b'].filter((value): value is string => Boolean(value)))]
+  return [...new Set([configured, 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'].filter((value): value is string => Boolean(value)))]
 }
 
-function logoWebModel(): 'groq/compound' | 'groq/compound-mini' {
-  return process.env.GROQ_LOGO_WEB_MODEL?.trim() === 'groq/compound'
-    ? 'groq/compound'
-    : 'groq/compound-mini'
+function logoWebModel() {
+  const configured = process.env.GROQ_LOGO_WEB_MODEL?.trim()
+  // Groq shut down the compound models, so ignore a setting that still names one.
+  return configured && !configured.startsWith('groq/compound') ? configured : DEFAULT_WEB_MODEL
 }
 
 export async function groqJson<T>(
@@ -187,7 +190,7 @@ export async function groqJson<T>(
 
 export async function groqWebJson<T>(
   messages: GroqMessage[],
-  options?: { timeoutMs?: number; model?: 'groq/compound' | 'groq/compound-mini' },
+  options?: { timeoutMs?: number; model?: string },
 ): Promise<{ data: T; model: string } | null> {
   const logoLookup = isCompanyWebLogoLookup(messages)
   const company = logoLookup ? companyNameFromMessages(messages) : ''
@@ -195,7 +198,7 @@ export async function groqWebJson<T>(
 
   if (cacheKey) {
     const cached = await readCompanyLogoCache(cacheKey)
-    if (cached?.resolverModel?.startsWith('groq/compound')) {
+    if (cached?.resolverModel?.startsWith(WEB_CACHE_PREFIX) || cached?.resolverModel?.startsWith('groq/compound')) {
       return {
         data: {
           official_url: cached.officialUrl ?? '',
@@ -209,7 +212,7 @@ export async function groqWebJson<T>(
   const apiKey = process.env.GROQ_API_KEY?.trim()
   if (!apiKey) return null
 
-  const model = options?.model ?? (logoLookup ? logoWebModel() : 'groq/compound-mini')
+  const model = options?.model ?? (logoLookup ? logoWebModel() : DEFAULT_WEB_MODEL)
 
   try {
     const response = await fetch(GROQ_ENDPOINT, {
@@ -217,26 +220,28 @@ export async function groqWebJson<T>(
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
-        'Groq-Model-Version': 'latest',
       },
       signal: AbortSignal.timeout(options?.timeoutMs ?? 20_000),
       body: JSON.stringify({
         model,
         temperature: 0,
-        response_format: { type: 'json_object' },
         messages,
-        compound_custom: {
-          tools: {
-            enabled_tools: ['web_search', 'visit_website'],
-          },
-        },
+        // No response_format: browser search does not support structured outputs.
+        tools: [{ type: 'browser_search' }],
+        tool_choice: 'required',
+        reasoning_effort: 'low',
+        max_completion_tokens: 4096,
       }),
     })
 
-    if (!response.ok) return null
+    if (!response.ok) {
+      console.warn('Groq web lookup failed', { model, status: response.status })
+      return null
+    }
 
     const payload = await response.json() as GroqResponse
-    const content = payload.choices?.[0]?.message?.content?.trim()
+    // Browser search adds citation marks such as 【2†L6-L10】, which would break the URLs.
+    const content = payload.choices?.[0]?.message?.content?.replace(/【[^】]*】/g, '').trim()
     if (!content) return null
 
     const data = parseJsonContent<T>(content)
@@ -250,7 +255,7 @@ export async function groqWebJson<T>(
         companyKey: cacheKey,
         officialUrl,
         logoUrl,
-        resolverModel: model,
+        resolverModel: `${WEB_CACHE_PREFIX}${model}`,
         ttlMs: officialUrl || logoUrl ? POSITIVE_LOGO_CACHE_TTL_MS : NEGATIVE_LOGO_CACHE_TTL_MS,
       })
     }
